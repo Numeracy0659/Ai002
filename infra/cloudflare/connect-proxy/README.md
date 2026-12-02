@@ -42,8 +42,16 @@ WebSocket open with backoff, because the edge rate-limits connection churn.
 ## Caveats
 
 - The shim runs where the client runs; it is not a public proxy.
-- Some sites block Cloudflare IP ranges outright (nodejs.org does), which shows
-  up as a TCP close right after the TLS ClientHello.
+- **Cloudflare Workers cannot open TCP to Cloudflare-fronted IPs** (loop
+  prevention). `api.openai.com` and `api.anthropic.com` are Cloudflare-fronted,
+  so the Worker returns `upstream connect failed` and the client sees `000`.
+  This is not fixable in Worker configuration.
+- Some sites block Cloudflare IP ranges outright (nodejs.org does, Google
+  returns 403), which shows up as a TCP close right after the TLS ClientHello.
+- Verified reachable through the tunnel: api.github.com, huggingface.co,
+  www.google.com, httpbin.org, ifconfig.me, proof.ovh.net.
+- Verified NOT reachable: api.openai.com, api.anthropic.com (CF-to-CF),
+  nodejs.org, generativelanguage.googleapis.com (IP block).
 - Free-plan WebSocket concurrency is limited; heavy parallel use needs a second
   Worker hostname.
 - No HTTP/2 or WebSocket-over-proxy special cases beyond raw byte pumping.
