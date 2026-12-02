@@ -45,11 +45,22 @@ async function probe(env) {
   }
 }
 
+/** name:token,name:token -> Map, plus the legacy single RELAY_TOKEN. */
+function tokenMap(env) {
+  const map = new Map();
+  for (const pair of String(env.RELAY_TOKENS || "").split(",")) {
+    const i = pair.indexOf(":");
+    if (i > 0) map.set(pair.slice(0, i).trim(), pair.slice(i + 1).trim());
+  }
+  if (env.RELAY_TOKEN) map.set("edge", env.RELAY_TOKEN);
+  return map;
+}
+
 /** Run one relay call through the Space and return the parsed JSON result. */
-async function relay(env, payload) {
+async function relay(env, payload, token) {
   const base = `${spaceUrl(env)}/gradio_api/call/relay`;
   const headers = { "Content-Type": "application/json" };
-  if (env.RELAY_TOKEN) headers.Authorization = `Bearer ${env.RELAY_TOKEN}`;
+  if (token) headers.Authorization = `Bearer ${token}`;
 
   const start = await fetch(base, {
     method: "POST",
@@ -64,7 +75,7 @@ async function relay(env, payload) {
   if (!eventId) return { error: "no event_id returned" };
 
   const stream = await fetch(`${base}/${eventId}`, {
-    headers: env.RELAY_TOKEN ? { Authorization: `Bearer ${env.RELAY_TOKEN}` } : {},
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
     signal: AbortSignal.timeout(60000),
   });
   const text = await stream.text();
@@ -78,9 +89,16 @@ async function relay(env, payload) {
 
 async function handleFetch(request, env) {
   const auth = request.headers.get("Authorization") || "";
-  if (!env.RELAY_TOKEN || auth !== `Bearer ${env.RELAY_TOKEN}`) {
-    return json({ error: "unauthorized" }, 401);
+  const presented = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+  const map = tokenMap(env);
+  let agent = null;
+  for (const [name, token] of map) {
+    if (token === presented) {
+      agent = name;
+      break;
+    }
   }
+  if (!agent) return json({ error: "unauthorized" }, 401);
   const raw = await request.text();
   if (raw.length > MAX_BODY) return json({ error: "request body too large" }, 413);
 
@@ -93,9 +111,9 @@ async function handleFetch(request, env) {
   if (!body.url) return json({ error: "url is required" }, 400);
 
   const headers = body.headers ? JSON.stringify(body.headers) : "";
-  const result = await relay(env, [body.url, body.method || "GET", headers, body.body || "", ""]);
+  const result = await relay(env, [body.url, body.method || "GET", headers, body.body || "", ""], presented);
   const status = result.status === 403 ? 403 : result.error ? 502 : 200;
-  return json(result, status);
+  return json({ ...result, edge_agent: agent }, status);
 }
 
 export default {
