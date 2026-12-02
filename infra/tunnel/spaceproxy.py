@@ -16,7 +16,7 @@ import os
 import socket
 import sys
 import threading
-import urllib.request
+import http.client
 
 SPACE = os.environ.get(
     "SPACE_TUNNEL_URL",
@@ -31,18 +31,46 @@ def log(*a):
     print("[spaceproxy]", *a, flush=True)
 
 
-def space_call(op, tid="", payload=""):
-    body = json.dumps({"data": [op, tid, payload, TOKEN]}).encode()
-    req = urllib.request.Request(
-        SPACE, data=body, method="POST",
-        headers={"Content-Type": "application/json", **UA})
-    event_id = json.load(urllib.request.urlopen(req, timeout=60))["event_id"]
-    raw = urllib.request.urlopen(f"{SPACE}/{event_id}", timeout=120).read().decode()
+HOST = "aliyu0659-tinyproxy-space.hf.space"
+BASE = "/gradio_api/call/tunnel"
+_tls = threading.local()
+
+
+def _conn():
+    """One keep-alive HTTPS connection per thread; TLS setup is the dominant cost."""
+    conn = getattr(_tls, "conn", None)
+    if conn is None:
+        conn = http.client.HTTPSConnection(HOST, timeout=120)
+        _tls.conn = conn
+    return conn
+
+
+def _parse(raw):
     for line in raw.splitlines():
         if line.startswith("data: "):
             data = json.loads(line[6:])
             return data[0] if isinstance(data, list) else data
     return {"error": "no data in stream"}
+
+
+def space_call(op, tid="", payload="", _retry=True):
+    body = json.dumps({"data": [op, tid, payload, TOKEN]})
+    conn = _conn()
+    try:
+        conn.request("POST", BASE, body=body,
+                     headers={"Content-Type": "application/json", **UA})
+        event_id = json.loads(conn.getresponse().read())["event_id"]
+        conn.request("GET", f"{BASE}/{event_id}", headers=UA)
+        return _parse(conn.getresponse().read().decode())
+    except (http.client.HTTPException, OSError, KeyError):
+        try:
+            conn.close()
+        except Exception:
+            pass
+        _tls.conn = None
+        if _retry:
+            return space_call(op, tid, payload, _retry=False)
+        return {"error": "space call failed", "eof": True}
 
 
 def handle(client):

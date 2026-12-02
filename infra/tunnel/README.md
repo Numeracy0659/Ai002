@@ -32,9 +32,19 @@ curl -x http://127.0.0.1:8890 https://api.openai.com/v1/models   # 401 = reachab
 | `api.anthropic.com` | 405 (reachable) |
 | `api.github.com` | 200 |
 | POST with JSON body | intact, echo verified |
-| Latency | ~930 ms median |
-| Throughput | ~210 KB/s |
+| Latency | ~719 ms median (keep-alive) |
+| Throughput | ~299 KB/s |
 | Egress | 18.224.137.117 (AWS) |
+
+## Run it as a service
+
+```bash
+./proxyctl proxy up --backend space      # pidfile-managed
+./proxyctl proxy status
+./proxyctl proxy down
+
+sudo PROXY_TOKEN=... ./deploy/install.sh # systemd, survives reboot
+```
 
 ## Trade-offs
 
