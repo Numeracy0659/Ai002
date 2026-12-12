@@ -411,12 +411,20 @@ def _logfile(name):
     return Path("/tmp") / f"proxy-{name}.log"
 
 
-def _alive(pid):
+def _alive(pid, script=None):
+    """PID reuse after a sandbox restart can make a stale pidfile look live."""
     try:
         os.kill(pid, 0)
-        return True
     except OSError:
         return False
+    if script:
+        try:
+            cmdline = open(f"/proc/{pid}/cmdline", "rb").read().decode(errors="ignore")
+        except OSError:
+            return False
+        if script not in cmdline:
+            return False
+    return True
 
 
 def _port_open(port):
@@ -433,13 +441,18 @@ def cmd_proxy(args):
 
     if args.action == "up":
         RUN.mkdir(exist_ok=True)
-        if pidfile.exists() and _alive(int(pidfile.read_text().strip())):
+        if pidfile.exists() and _alive(int(pidfile.read_text().strip()), script):
             print(f"{args.backend} proxy already running (pid {pidfile.read_text().strip()})")
             return
         tokens = load_tokens()
         agent = args.agent or ("artex" if args.backend == "space" else "edge")
         if agent not in tokens:
             sys.exit(f"unknown agent: {agent}")
+        if args.backend == "cf":
+            try:
+                import websockets  # noqa: F401
+            except ImportError:
+                sys.exit("cf backend needs the websockets package: pip install websockets")
         env = dict(os.environ, PROXY_TOKEN=tokens[agent])
         log = open(logfile, "ab")
         proc = subprocess.Popen(
@@ -475,7 +488,7 @@ def cmd_proxy(args):
         return
 
     if args.action == "status":
-        running = pidfile.exists() and _alive(int(pidfile.read_text().strip()))
+        running = pidfile.exists() and _alive(int(pidfile.read_text().strip()), script)
         print(f"backend   {args.backend}")
         print(f"process   {'running (pid %s)' % pidfile.read_text().strip() if running else 'stopped'}")
         print(f"port      {port} {'listening' if _port_open(port) else 'closed'}")
