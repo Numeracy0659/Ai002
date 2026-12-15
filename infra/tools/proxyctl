@@ -448,15 +448,18 @@ def cmd_proxy(args):
         agent = args.agent or ("artex" if args.backend == "space" else "edge")
         if agent not in tokens:
             sys.exit(f"unknown agent: {agent}")
+        py = sys.executable
         if args.backend == "cf":
-            try:
-                import websockets  # noqa: F401
-            except ImportError:
-                sys.exit("cf backend needs the websockets package: pip install websockets")
+            venv = Path("/workspace/.venv/bin/python")
+            if venv.exists():
+                py = str(venv)
+            probe = subprocess.run([py, "-c", "import websockets"], capture_output=True)
+            if probe.returncode != 0:
+                sys.exit("cf backend needs websockets: /workspace/.venv/bin/pip install websockets")
         env = dict(os.environ, PROXY_TOKEN=tokens[agent])
         log = open(logfile, "ab")
         proc = subprocess.Popen(
-            [sys.executable, str(ROOT / script), "--port", str(port)],
+            [py, str(ROOT / script), "--port", str(port)],
             env=env, stdout=log, stderr=log, start_new_session=True)
         pidfile.write_text(str(proc.pid))
         for _ in range(40):
@@ -605,6 +608,18 @@ def cmd_doctor(args):
     except Exception as exc:
         add("download", "1 MiB parallel", False, str(exc)[:60])
 
+    # keepalive layer (deep probe served by the Cloudflare worker)
+    try:
+        edge_req = urllib.request.Request(
+            f"{EDGE_URL}/health", headers={"User-Agent": "proxyctl/1.0"})
+        with urllib.request.urlopen(edge_req, timeout=90) as resp:
+            edge = json.loads(resp.read())
+        add("edge keepalive", "deep probe", bool(edge.get("ready")),
+            f"status {edge.get('status')} {edge.get('ms')}ms "
+            f"endpoints={edge.get('endpoints')} attempt={edge.get('attempt')}")
+    except Exception as exc:
+        add("edge keepalive", "deep probe", False, str(exc)[:60])
+
     # security
     bad = relay_call(space, "invalid-token", "https://api.github.com/zen")
     add("relay /fetch", "bad token rejected",
@@ -620,7 +635,7 @@ def cmd_doctor(args):
         add(name, "ssrf blocked", status in (None, 502, 403), f"{status}")
 
     # report
-    width = max(len(n) for n in DOCTOR_TRANSPORTS) + 2
+    width = max(len(n) for n in list(DOCTOR_TRANSPORTS) + ["edge keepalive", "download"]) + 2
     print(f"{'transport'.ljust(width)} check              result")
     for transport, check, ok, detail in checks:
         mark = "SKIP" if ok is None else ("PASS" if ok else "FAIL")

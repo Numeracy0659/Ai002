@@ -30,19 +30,45 @@ function spaceUrl(env) {
   return (env.SPACE_URL || DEFAULT_SPACE).replace(/\/+$/, "");
 }
 
-/** Probe the Space root. 200 means the app is awake and serving. */
-async function probe(env) {
+/**
+ * Deep liveness probe.
+ *
+ * The Space root answers 200 even while the app is paused (HF serves a
+ * "sleeping" page), so status alone proves nothing. /gradio_api/info is served
+ * by the app itself and returns JSON with named_endpoints only when it is
+ * actually running. Retries absorb a cold start.
+ */
+async function probe(env, attempts = 3) {
   const started = Date.now();
-  try {
-    const res = await fetch(`${spaceUrl(env)}/`, {
-      method: "GET",
-      signal: AbortSignal.timeout(30000),
-      headers: { "User-Agent": "tinyproxy-keepalive/1.0" },
-    });
-    return { ok: res.status === 200, status: res.status, ms: Date.now() - started };
-  } catch (err) {
-    return { ok: false, status: 0, ms: Date.now() - started, error: String(err) };
+  let last = { ok: false, status: 0, ms: 0 };
+  for (let i = 0; i < attempts; i++) {
+    try {
+      const res = await fetch(`${spaceUrl(env)}/gradio_api/info`, {
+        method: "GET",
+        signal: AbortSignal.timeout(30000),
+        headers: { "User-Agent": "tinyproxy-keepalive/1.1" },
+      });
+      const body = await res.text();
+      let awake = false;
+      let endpoints = 0;
+      try {
+        const info = JSON.parse(body);
+        const named = info && info.named_endpoints;
+        if (res.status === 200 && named && typeof named === "object") {
+          awake = true;
+          endpoints = Object.keys(named).length;
+        }
+      } catch {
+        /* not JSON: the sleeping page or a proxy error */
+      }
+      last = { ok: awake, status: res.status, ms: Date.now() - started, endpoints, attempt: i + 1 };
+      if (awake) return last;
+    } catch (err) {
+      last = { ok: false, status: 0, ms: Date.now() - started, attempt: i + 1, error: String(err) };
+    }
+    if (i < attempts - 1) await new Promise((r) => setTimeout(r, 5000 * (i + 1)));
   }
+  return last;
 }
 
 /** name:token,name:token -> Map, plus the legacy single RELAY_TOKEN. */
