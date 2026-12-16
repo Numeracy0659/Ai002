@@ -46,9 +46,9 @@ const config: ExpoConfig = {
   icon: "./assets/images/icon.png",
   scheme: env.scheme,
   userInterfaceStyle: "automatic",
-  // Keep the first device release on the stable bridge while the native terminal
-  // module is being validated across older 32-bit Android devices.
-  newArchEnabled: false,
+  // Reanimated 4 (pulled in by expo-router 6) has no legacy-architecture
+  // implementation, so the New Architecture is mandatory on this SDK.
+  newArchEnabled: true,
   ios: {
     supportsTablet: true,
     bundleIdentifier: env.iosBundleId,
