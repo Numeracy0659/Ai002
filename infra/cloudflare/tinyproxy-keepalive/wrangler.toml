@@ -1,0 +1,11 @@
+name = "tinyproxy-keepalive"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+SPACE_URL = "https://aliyu0659-tinyproxy-space.hf.space"
+
+[triggers]
+crons = ["*/5 * * * *"]
+
+# Secrets (never commit): wrangler secret put RELAY_TOKEN / ALERT_WEBHOOK

@@ -1,0 +1,32 @@
+[Unit]
+Description=Space-backed HTTP CONNECT proxy (egress via Hugging Face Space)
+Documentation=file:///opt/tinyproxy-proxy/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tinyproxy
+Group=tinyproxy
+WorkingDirectory=/opt/tinyproxy-proxy
+EnvironmentFile=/etc/tinyproxy-proxy.env
+ExecStart=/usr/bin/python3 /opt/tinyproxy-proxy/spaceproxy.py --port 8890
+Restart=always
+RestartSec=3
+
+# resource guardrails
+MemoryMax=256M
+TasksMax=256
+
+# sandboxing
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

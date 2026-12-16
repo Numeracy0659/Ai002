@@ -71,3 +71,5 @@ release/*.apk
 release/*.aab
 release/*.json
 !release/release-manifest.schema.json
+.wrangler/
+node_modules/

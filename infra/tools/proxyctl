@@ -1,0 +1,722 @@
+#!/usr/bin/env python3
+"""proxyctl - manage egress relays on the tinyproxy Space fleet.
+
+The relay lives on a Hugging Face ZeroGPU Space that runs tinyproxy natively.
+This CLI is the operator interface: mint per-agent credentials, hand out the
+endpoint, fetch through the proxy, and check health.
+"""
+
+import argparse
+import base64
+import json
+import os
+import secrets
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+SECRETS = Path(os.environ.get("PROXY_SECRETS_DIR", "/workspace/secrets"))
+VAULT = SECRETS / "relay-tokens"
+HF_TOKEN_FILE = SECRETS / "hf-token"
+REGISTRY = ROOT / "registry.json"
+INCIDENTS = ROOT / "INCIDENTS.jsonl"
+DEFAULT_SPACE = "https://aliyu0659-tinyproxy-space.hf.space"
+DEFAULT_REPO = "Aliyu0659/tinyproxy-space"
+EDGE_URL = "https://tinyproxy-keepalive.second-brain-minop1098.workers.dev"
+
+
+def load_registry():
+    if REGISTRY.exists():
+        return json.loads(REGISTRY.read_text())
+    return {"space": DEFAULT_SPACE, "repo": DEFAULT_REPO, "agents": {}}
+
+
+def save_registry(reg):
+    REGISTRY.write_text(json.dumps(reg, indent=2) + "\n")
+
+
+def load_tokens():
+    out = {}
+    if VAULT.exists():
+        for line in VAULT.read_text().splitlines():
+            if "=" in line:
+                name, _, tok = line.partition("=")
+                out[name.strip()] = tok.strip()
+    return out
+
+
+def save_tokens(tokens):
+    VAULT.write_text("".join(f"{k}={v}\n" for k, v in tokens.items()))
+    os.chmod(VAULT, 0o600)
+
+
+def incident(kind, detail, severity="warning"):
+    INCIDENTS.parent.mkdir(parents=True, exist_ok=True)
+    with INCIDENTS.open("a") as fh:
+        fh.write(
+            json.dumps(
+                {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                 "kind": kind, "severity": severity, "detail": detail}
+            )
+            + "\n"
+        )
+
+
+def hf_api(path, method="GET", payload=None):
+    token = HF_TOKEN_FILE.read_text().strip() if HF_TOKEN_FILE.exists() else ""
+    if not token:
+        sys.exit("no HF token at %s - run `hf auth login` and copy it" % HF_TOKEN_FILE)
+    req = urllib.request.Request(
+        f"https://huggingface.co{path}",
+        data=json.dumps(payload).encode() if payload else None,
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        method=method,
+    )
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return resp.status
+
+
+def push_tokens(reg):
+    tokens = load_tokens()
+    value = ",".join(f"{name}:{tok}" for name, tok in tokens.items())
+    code = hf_api(f"/api/spaces/{reg['repo']}/secrets", "POST",
+                  {"key": "RELAY_TOKENS", "value": value})
+    hf_api(f"/api/spaces/{reg['repo']}/restart", "POST")
+    return code
+
+
+def relay_call(space, token, url, method="GET", headers="", body="", timeout=90):
+    payload = json.dumps({"data": [url, method, headers, body, ""]}).encode()
+    req = urllib.request.Request(
+        f"{space}/gradio_api/call/relay",
+        data=payload,
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        event_id = json.load(resp)["event_id"]
+    with urllib.request.urlopen(f"{space}/gradio_api/call/relay/{event_id}", timeout=timeout) as resp:
+        raw = resp.read().decode()
+    for line in raw.splitlines():
+        if line.startswith("data: "):
+            data = json.loads(line[6:])
+            parsed = data[0] if isinstance(data, list) else data
+            return parsed if isinstance(parsed, dict) else {"error": "empty relay result"}
+    return {"error": "no data in stream", "raw": raw[:300]}
+
+
+def cmd_list(args):
+    reg = load_registry()
+    tokens = load_tokens()
+    print(f"space: {reg['space']}")
+    print(f"{'AGENT':<14}{'TOKEN':<10}{'CREATED':<12}OWNER")
+    for name, meta in sorted(reg["agents"].items()):
+        state = "set" if name in tokens else "MISSING"
+        print(f"{name:<14}{state:<10}{meta.get('created','-'):<12}{meta.get('owner','-')}")
+    orphan = set(tokens) - set(reg["agents"])
+    if orphan:
+        print(f"unregistered tokens: {', '.join(sorted(orphan))}")
+
+
+def cmd_env(args):
+    reg = load_registry()
+    tokens = load_tokens()
+    if args.agent not in tokens:
+        sys.exit(f"unknown agent: {args.agent}")
+    print(f"export PROXY_ENDPOINT={reg['space']}/gradio_api/call/relay")
+    print(f"export PROXY_TOKEN={tokens[args.agent]}")
+    print(f"export PROXY_AGENT={args.agent}")
+
+
+def cmd_get(args):
+    reg = load_registry()
+    tokens = load_tokens()
+    if args.agent not in tokens:
+        sys.exit(f"unknown agent: {args.agent}")
+    r = relay_call(reg["space"], tokens[args.agent], args.url,
+                   args.method, args.headers or "", args.body or "")
+    if "error" in r and "status" not in r:
+        incident("relay_error", f"{args.agent} {args.url}: {r['error']}", "error")
+    print(json.dumps(r, indent=2)[:4000])
+
+
+def cmd_health(args):
+    reg = load_registry()
+    tokens = load_tokens()
+    ok = True
+    try:
+        with urllib.request.urlopen(reg["space"] + "/", timeout=45) as resp:
+            print(f"page      {resp.status}")
+            ok = ok and resp.status == 200
+    except Exception as exc:
+        print(f"page      FAIL {exc}")
+        incident("health_page", str(exc), "critical")
+        ok = False
+    probe = next(iter(tokens.items()), None)
+    if probe:
+        name, tok = probe
+        r = relay_call(reg["space"], tok, "https://ifconfig.me/ip")
+        if r.get("status") == 200:
+            print(f"egress    {r['body'].strip()} via {name} ({r['ms']}ms)")
+        else:
+            print(f"egress    FAIL {r}")
+            incident("health_egress", str(r)[:200], "critical")
+            ok = False
+    print("status    " + ("healthy" if ok else "degraded"))
+    sys.exit(0 if ok else 1)
+
+
+def cmd_add(args):
+    reg = load_registry()
+    tokens = load_tokens()
+    if args.agent in tokens:
+        sys.exit(f"{args.agent} already exists - revoke first")
+    tokens[args.agent] = secrets.token_urlsafe(32)
+    save_tokens(tokens)
+    reg["agents"][args.agent] = {
+        "owner": args.owner,
+        "created": time.strftime("%Y-%m-%d"),
+        "rate_per_min": args.rate,
+        "note": args.note or "",
+    }
+    save_registry(reg)
+    print(f"minted {args.agent}; pushing secret to {reg['repo']} ...")
+    print("secret http", push_tokens(reg))
+    incident("agent_added", f"{args.agent} by {args.owner}", "info")
+    print(f"done - run: proxyctl env {args.agent}")
+
+
+def cmd_revoke(args):
+    reg = load_registry()
+    tokens = load_tokens()
+    if args.agent not in tokens:
+        sys.exit(f"unknown agent: {args.agent}")
+    del tokens[args.agent]
+    save_tokens(tokens)
+    reg["agents"].pop(args.agent, None)
+    save_registry(reg)
+    print(f"revoked {args.agent}; pushing secret ...")
+    print("secret http", push_tokens(reg))
+    incident("agent_revoked", args.agent, "info")
+
+
+def cmd_sync(args):
+    reg = load_registry()
+    print("secret http", push_tokens(reg))
+    print("space restarted; allow ~60s")
+
+
+def cmd_test(args):
+    reg = load_registry()
+    tokens = load_tokens()
+    if not tokens:
+        sys.exit("no agents registered")
+    name, tok = next(iter(tokens.items()))
+    space = reg["space"]
+    checks = []
+    r = relay_call(space, "not-a-real-token", "https://ifconfig.me/ip")
+    checks.append(("bad token rejected", r.get("error") == "unknown token"))
+    r = relay_call(space, tok, "http://169.254.169.254/latest/meta-data/")
+    checks.append(("metadata blocked", "blocked" in str(r.get("error", ""))))
+    r = relay_call(space, tok, "https://ifconfig.me/ip")
+    checks.append(("https via CONNECT", r.get("status") == 200))
+    checks.append(("attribution", r.get("agent") == name))
+    for label, passed in checks:
+        print(f"{'PASS' if passed else 'FAIL'}  {label}")
+    sys.exit(0 if all(p for _, p in checks) else 1)
+
+
+
+def decode_body(r):
+    if r.get("body_base64"):
+        return base64.b64decode(r["body"])
+    return r["body"].encode("utf-8")
+
+
+def cmd_head(args):
+    reg = load_registry()
+    tokens = load_tokens()
+    if args.agent not in tokens:
+        sys.exit(f"unknown agent: {args.agent}")
+    r = relay_call(reg["space"], tokens[args.agent], args.url, "HEAD")
+    h = {k.lower(): v for k, v in (r.get("headers") or {}).items()}
+    print(json.dumps({
+        "status": r.get("status"),
+        "content_length": h.get("content-length"),
+        "accept_ranges": h.get("accept-ranges"),
+        "content_type": h.get("content-type"),
+    }, indent=2))
+
+
+
+def _range_get(space, token, url, start, end, attempts=5):
+    headers = json.dumps({"Range": f"bytes={start}-{end}"})
+    delay = 1.0
+    last = "unknown"
+    for _ in range(attempts):
+        r = relay_call(space, token, url, "GET", headers, timeout=180)
+        status = r.get("status")
+        if status in (200, 206):
+            return decode_body(r)
+        last = r.get("error") or f"status {status}"
+        if status not in (429, 500, 502, 503, 504):
+            raise RuntimeError(last)
+        time.sleep(delay)
+        delay *= 2
+    raise RuntimeError(f"gave up after {attempts} attempts: {last}")
+
+
+def cmd_download(args):
+    """Pull any size through the relay using HTTP Range chunks, resumable."""
+    reg = load_registry()
+    tokens = load_tokens()
+    if args.agent not in tokens:
+        sys.exit(f"unknown agent: {args.agent}")
+    space, tok = reg["space"], tokens[args.agent]
+    dest = Path(args.out).expanduser()
+    part = dest.with_name(dest.name + ".part")
+    chunk = max(1, args.chunk) * 1024 * 1024
+
+    h = relay_call(space, tok, args.url, "HEAD")
+    hh = {k.lower(): v for k, v in (h.get("headers") or {}).items()}
+    try:
+        total = int(hh.get("content-length") or 0)
+    except ValueError:
+        total = 0
+    ranges = "bytes" in str(hh.get("accept-ranges", "")).lower()
+    if not total or not ranges:
+        # Some hosts answer HEAD poorly (redirects, no headers). Probe one byte
+        # and read Content-Range instead of trusting HEAD.
+        probe = relay_call(space, tok, args.url, "GET", json.dumps({"Range": "bytes=0-0"}))
+        cr = probe.get("content_range") or ""
+        if "/" in cr:
+            try:
+                total = int(cr.rsplit("/", 1)[1])
+                ranges = True
+            except ValueError:
+                pass
+    if not ranges:
+        print("upstream does not support Range; single-pass only (<= 8 MiB)")
+
+    offset = part.stat().st_size if (part.exists() and not args.no_resume) else 0
+    if offset:
+        print(f"resuming at {offset} bytes")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    # Parallel path: independent ranges, no resume state, biggest throughput win.
+    if args.parallel > 1 and ranges and total and not offset:
+        import concurrent.futures as cf
+
+        n = max(1, args.parallel)
+        # each span must stay under the relay's per-request cap
+        span = min(-(-total // n), max(1, args.chunk) * 1024 * 1024)
+        spans = [(start, min(total, start + span) - 1) for start in range(0, total, span)]
+        spans = [s for s in spans if s[0] <= s[1]]
+        started = time.time()
+        with cf.ThreadPoolExecutor(max_workers=len(spans)) as pool:
+            results = list(pool.map(lambda sp: _range_get(space, tok, args.url, *sp), spans))
+        blob = b"".join(results)
+        if len(blob) != total:
+            sys.exit(f"size mismatch: {len(blob)} != {total}")
+        dest.write_bytes(blob)
+        took = time.time() - started
+        print(f"saved {dest} ({total} bytes) in {took:.1f}s "
+              f"({total / took / 1048576:.1f} MiB/s, {len(spans)} parallel chunks)")
+        return
+
+    with part.open("ab" if offset else "wb") as fh:
+        while True:
+            headers = json.dumps({"Range": f"bytes={offset}-{offset + chunk - 1}"}) if ranges else ""
+            r = relay_call(space, tok, args.url, "GET", headers, timeout=180)
+            if r.get("status") not in (200, 206):
+                sys.exit(f"\nfailed at offset {offset}: {r.get('error') or r.get('status')}")
+            data = decode_body(r)
+            if not data:
+                break
+            fh.write(data)
+            offset += len(data)
+            label = f"{100 * offset / total:5.1f}%" if total else f"{offset} B"
+            print(f"  {label}  {offset}{'/' + str(total) if total else ''}", end="\r", flush=True)
+            if r.get("status") == 200 or not ranges:
+                break
+            if len(data) < chunk:
+                break
+    print()
+    size = part.stat().st_size
+    if total and size != total:
+        sys.exit(f"size mismatch: {size} != {total} - kept {part}, rerun to resume")
+    part.replace(dest)
+    print(f"saved {dest} ({size} bytes)")
+
+
+
+def cmd_report(args):
+    reg = load_registry()
+    tokens = load_tokens()
+    print(f"space      {reg['space']}")
+    print(f"agents     {len(reg['agents'])} ({', '.join(sorted(reg['agents']))})")
+    try:
+        with urllib.request.urlopen(reg["space"] + "/", timeout=45) as resp:
+            print(f"page       {resp.status}")
+    except Exception as exc:
+        print(f"page       FAIL {exc}")
+        incident("report_page", str(exc), "critical")
+    if tokens:
+        name, tok = next(iter(tokens.items()))
+        r = relay_call(reg["space"], tok, "https://ifconfig.me/ip")
+        if r.get("status") == 200:
+            print(f"egress     {r['body'].strip()} ({r['ms']} ms via {name})")
+        else:
+            print(f"egress     FAIL {r.get('error') or r.get('status')}")
+            incident("report_egress", str(r)[:200], "critical")
+    print("limits     8 MiB/request, 45 s upstream, 60 req/min/token, Range chunked downloads")
+    try:
+        edge_req = urllib.request.Request(
+            EDGE_URL + "/health", headers={"User-Agent": "proxyctl/1.0"}
+        )
+        with urllib.request.urlopen(edge_req, timeout=45) as resp:
+            e = json.load(resp)
+        print(f"edge       ok (cron */5, {e.get('ms')} ms)")
+    except Exception as exc:
+        print(f"edge       FAIL {exc}")
+        incident("edge_health", str(exc), "warning")
+    if INCIDENTS.exists():
+        lines = INCIDENTS.read_text().strip().splitlines()[-5:]
+        print("incidents  " + (f"{len(lines)} recent" if lines else "none"))
+        for line in lines:
+            try:
+                e = json.loads(line)
+                print(f"  {e['ts']}  {e['severity']:<9}{e['kind']}: {e['detail'][:70]}")
+            except Exception:
+                pass
+    else:
+        print("incidents  none")
+
+
+
+RUN = ROOT / "run"
+BACKENDS = {"space": ("spaceproxy.py", 8890), "cf": ("wsproxy.py", 8888)}
+
+
+def _pidfile(name):
+    return RUN / f"{name}.pid"
+
+
+def _logfile(name):
+    return Path("/tmp") / f"proxy-{name}.log"
+
+
+def _alive(pid, script=None):
+    """PID reuse after a sandbox restart can make a stale pidfile look live."""
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    if script:
+        try:
+            cmdline = open(f"/proc/{pid}/cmdline", "rb").read().decode(errors="ignore")
+        except OSError:
+            return False
+        if script not in cmdline:
+            return False
+    return True
+
+
+def _port_open(port):
+    with socket.socket() as probe:
+        probe.settimeout(1)
+        return probe.connect_ex(("127.0.0.1", port)) == 0
+
+
+def cmd_proxy(args):
+    script, default_port = BACKENDS[args.backend]
+    port = args.port or default_port
+    pidfile = _pidfile(args.backend)
+    logfile = _logfile(args.backend)
+
+    if args.action == "up":
+        RUN.mkdir(exist_ok=True)
+        if pidfile.exists() and _alive(int(pidfile.read_text().strip()), script):
+            print(f"{args.backend} proxy already running (pid {pidfile.read_text().strip()})")
+            return
+        tokens = load_tokens()
+        agent = args.agent or ("artex" if args.backend == "space" else "edge")
+        if agent not in tokens:
+            sys.exit(f"unknown agent: {agent}")
+        py = sys.executable
+        if args.backend == "cf":
+            venv = Path("/workspace/.venv/bin/python")
+            if venv.exists():
+                py = str(venv)
+            probe = subprocess.run([py, "-c", "import websockets"], capture_output=True)
+            if probe.returncode != 0:
+                sys.exit("cf backend needs websockets: /workspace/.venv/bin/pip install websockets")
+        env = dict(os.environ, PROXY_TOKEN=tokens[agent])
+        log = open(logfile, "ab")
+        proc = subprocess.Popen(
+            [py, str(ROOT / script), "--port", str(port)],
+            env=env, stdout=log, stderr=log, start_new_session=True)
+        pidfile.write_text(str(proc.pid))
+        for _ in range(40):
+            if _port_open(port):
+                print(f"{args.backend} proxy up on 127.0.0.1:{port} "
+                      f"(pid {proc.pid}, agent {agent})")
+                incident("proxy_up", f"{args.backend} port {port} agent {agent}", "info")
+                return
+            if proc.poll() is not None:
+                break
+            time.sleep(0.5)
+        sys.exit(f"failed to start; see {logfile}")
+
+    if args.action == "down":
+        if not pidfile.exists():
+            sys.exit(f"{args.backend} proxy not running")
+        pid = int(pidfile.read_text().strip())
+        if _alive(pid):
+            os.kill(pid, 15)
+            for _ in range(20):
+                if not _alive(pid):
+                    break
+                time.sleep(0.25)
+            if _alive(pid):
+                os.kill(pid, 9)
+        pidfile.unlink(missing_ok=True)
+        incident("proxy_down", args.backend, "info")
+        print(f"{args.backend} proxy stopped")
+        return
+
+    if args.action == "status":
+        running = pidfile.exists() and _alive(int(pidfile.read_text().strip()), script)
+        print(f"backend   {args.backend}")
+        print(f"process   {'running (pid %s)' % pidfile.read_text().strip() if running else 'stopped'}")
+        print(f"port      {port} {'listening' if _port_open(port) else 'closed'}")
+        print(f"log       {logfile}")
+        sys.exit(0 if running and _port_open(port) else 1)
+
+    if args.action == "logs":
+        print(logfile.read_text()[-2000:] if logfile.exists() else "no log yet")
+        return
+
+
+
+DOCTOR_TRANSPORTS = {
+    "relay /fetch": {"kind": "relay"},
+    "space CONNECT": {"kind": "proxy", "port": 8890},
+    "cf CONNECT": {"kind": "proxy", "port": 8888},
+}
+
+
+def _nvidia_key():
+    for path in (Path("/workspace/.artex/nvidia-key"), Path("/workspace/secrets/nvidia-key")):
+        if path.exists():
+            return path.read_text().strip()
+    return None
+
+
+def _via_proxy(proxy_url, url, headers=None, timeout=60):
+    """Return (status, ms); status None means the transport itself failed."""
+    started = time.time()
+    try:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
+        req = urllib.request.Request(
+            url, headers={"User-Agent": "proxyctl/1.0", **(headers or {})})
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                resp.read(1024)
+                status = resp.status
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+        return status, int((time.time() - started) * 1000)
+    except Exception:
+        return None, int((time.time() - started) * 1000)
+
+
+def _relay_probe(space, token, url, headers=None, timeout=60):
+    started = time.time()
+    r = relay_call(space, token, url, "GET", json.dumps(headers or {}), "", timeout=timeout)
+    return r.get("status"), int((time.time() - started) * 1000)
+
+
+def cmd_doctor(args):
+    tokens = load_tokens()
+    agent = args.agent or "artex"
+    token = tokens.get(agent)
+    if not token:
+        sys.exit(f"unknown agent: {agent}")
+    key = _nvidia_key()
+    space = args.space or DEFAULT_SPACE
+
+    checks = []          # (transport, check, ok, detail)
+    latencies = {}
+
+    def add(transport, check, ok, detail=""):
+        checks.append((transport, check, ok, detail))
+
+    for name, cfg in DOCTOR_TRANSPORTS.items():
+        if cfg["kind"] == "relay":
+            probe = lambda url, headers=None: _relay_probe(space, token, url, headers)
+            up = True
+        else:
+            proxy = f"http://127.0.0.1:{cfg['port']}"
+            up = _port_open(cfg["port"])
+            probe = lambda url, headers=None, p=proxy: _via_proxy(p, url, headers)
+
+        if not up:
+            add(name, "transport", False, f"not running - ./proxyctl proxy up --backend "
+                f"{'space' if cfg.get('port') == 8890 else 'cf'}")
+            continue
+
+        status, ms = probe("https://api.openai.com/v1/models")
+        reachable = status in (200, 401)
+        add(name, "openai", reachable if name != "cf CONNECT" else not reachable,
+            f"{status} {'reachable' if reachable else 'blocked'}"
+            + (" (expected block: CF-to-CF)" if name == "cf CONNECT" else ""))
+        latencies.setdefault(name, []).append(ms)
+
+        status, ms = probe("https://api.anthropic.com/v1/messages")
+        reachable = status in (200, 401, 405)
+        add(name, "anthropic", reachable if name != "cf CONNECT" else not reachable,
+            f"{status} {'reachable' if reachable else 'blocked'}"
+            + (" (expected block: CF-to-CF)" if name == "cf CONNECT" else ""))
+        latencies.setdefault(name, []).append(ms)
+
+        if key:
+            status, ms = probe("https://integrate.api.nvidia.com/v1/models",
+                               {"Authorization": f"Bearer {key}"})
+            add(name, "auth (nvidia)", status == 200, f"{status} authenticated call")
+        else:
+            add(name, "auth (nvidia)", None, "no key at /workspace/.artex/nvidia-key")
+
+    # download path
+    try:
+        target = "/tmp/doctor.bin"
+        Path(target).unlink(missing_ok=True)
+        started = time.time()
+        rc = subprocess.run(
+            [sys.executable, str(ROOT / "proxyctl"), "download", agent,
+             "https://proof.ovh.net/files/1Mb.dat", target, "--parallel", "4"],
+            capture_output=True, text=True, timeout=240)
+        size = Path(target).stat().st_size if Path(target).exists() else 0
+        add("download", "1 MiB parallel", rc.returncode == 0 and size == 1048576,
+            f"{size} bytes in {time.time() - started:.1f}s")
+    except Exception as exc:
+        add("download", "1 MiB parallel", False, str(exc)[:60])
+
+    # keepalive layer (deep probe served by the Cloudflare worker)
+    try:
+        edge_req = urllib.request.Request(
+            f"{EDGE_URL}/health", headers={"User-Agent": "proxyctl/1.0"})
+        with urllib.request.urlopen(edge_req, timeout=90) as resp:
+            edge = json.loads(resp.read())
+        add("edge keepalive", "deep probe", bool(edge.get("ready")),
+            f"status {edge.get('status')} {edge.get('ms')}ms "
+            f"endpoints={edge.get('endpoints')} attempt={edge.get('attempt')}")
+    except Exception as exc:
+        add("edge keepalive", "deep probe", False, str(exc)[:60])
+
+    # security
+    bad = relay_call(space, "invalid-token", "https://api.github.com/zen")
+    add("relay /fetch", "bad token rejected",
+        (bad.get("error") or "").lower().startswith("unknown"), str(bad.get("error")))
+    blocked = relay_call(space, token, "http://127.0.0.1:80/")
+    add("relay /fetch", "ssrf blocked",
+        "blocked" in str(blocked.get("error", "")).lower(), str(blocked.get("error")))
+    for name, cfg in DOCTOR_TRANSPORTS.items():
+        if cfg["kind"] != "proxy" or not _port_open(cfg["port"]):
+            continue
+        # https forces CONNECT, which is the path that must refuse private targets
+        status, _ = _via_proxy(f"http://127.0.0.1:{cfg['port']}", "https://127.0.0.1/")
+        add(name, "ssrf blocked", status in (None, 502, 403), f"{status}")
+
+    # report
+    width = max(len(n) for n in list(DOCTOR_TRANSPORTS) + ["edge keepalive", "download"]) + 2
+    print(f"{'transport'.ljust(width)} check              result")
+    for transport, check, ok, detail in checks:
+        mark = "SKIP" if ok is None else ("PASS" if ok else "FAIL")
+        print(f"{transport.ljust(width)} {check.ljust(18)} {mark}  {detail}")
+    for name, samples in latencies.items():
+        print(f"{name.ljust(width)} latency            {max(samples)} ms (worst of {len(samples)})")
+
+    failed = [c for c in checks if c[2] is False]
+    skipped = [c for c in checks if c[2] is None]
+    passed = len(checks) - len(failed) - len(skipped)
+    print()
+    print(f"{passed} passed, {len(failed)} failed, {len(skipped)} skipped")
+    if failed:
+        for transport, check, _, detail in failed:
+            print(f"  FAIL {transport} / {check}: {detail}")
+    sys.exit(1 if failed else 0)
+
+
+def main():
+    p = argparse.ArgumentParser(prog="proxyctl", description=__doc__)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("list", help="list agents").set_defaults(fn=cmd_list)
+
+    e = sub.add_parser("env", help="print env vars for an agent")
+    e.add_argument("agent")
+    e.set_defaults(fn=cmd_env)
+
+    g = sub.add_parser("get", help="fetch a URL through the relay")
+    g.add_argument("agent")
+    g.add_argument("url")
+    g.add_argument("--method", default="GET")
+    g.add_argument("--headers", default="")
+    g.add_argument("--body", default="")
+    g.set_defaults(fn=cmd_get)
+
+    sub.add_parser("health", help="probe page + egress").set_defaults(fn=cmd_health)
+    sub.add_parser("report", help="full operator report").set_defaults(fn=cmd_report)
+
+    px = sub.add_parser("proxy", help="manage a CONNECT proxy process")
+    px.add_argument("action", choices=["up", "down", "status", "logs"])
+    px.add_argument("--backend", choices=["space", "cf"], default="space")
+    px.add_argument("--port", type=int)
+    px.add_argument("--agent")
+    px.set_defaults(fn=cmd_proxy)
+
+    doc = sub.add_parser("doctor", help="verify every egress path end to end")
+    doc.add_argument("--agent", default="artex")
+    doc.add_argument("--space")
+    doc.set_defaults(fn=cmd_doctor)
+    sub.add_parser("test", help="run the security self-tests").set_defaults(fn=cmd_test)
+    sub.add_parser("sync", help="push vault tokens to the Space secret").set_defaults(fn=cmd_sync)
+
+    hd = sub.add_parser("head", help="HEAD a URL through the relay")
+    hd.add_argument("agent")
+    hd.add_argument("url")
+    hd.set_defaults(fn=cmd_head)
+
+    dl = sub.add_parser("download", help="resumable chunked download through the relay")
+    dl.add_argument("agent")
+    dl.add_argument("url")
+    dl.add_argument("out")
+    dl.add_argument("--chunk", type=int, default=4, help="MiB per request (default 4)")
+    dl.add_argument("--no-resume", action="store_true")
+    dl.add_argument("--parallel", type=int, default=1, help="concurrent range fetches (fresh downloads only)")
+    dl.set_defaults(fn=cmd_download)
+
+    a = sub.add_parser("add", help="mint a token for an agent")
+    a.add_argument("agent")
+    a.add_argument("--owner", default="aliyu")
+    a.add_argument("--rate", type=int, default=60)
+    a.add_argument("--note", default="")
+    a.set_defaults(fn=cmd_add)
+
+    r = sub.add_parser("revoke", help="revoke an agent token")
+    r.add_argument("agent")
+    r.set_defaults(fn=cmd_revoke)
+
+    args = p.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,55 @@
+name: keepalive
+
+# Second, independent keepalive layer for the tinyproxy Space.
+# Cloudflare cron is the primary; this runs on GitHub infrastructure so a
+# Cloudflare-side outage cannot let the Space hit the 48h inactivity pause.
+#
+# No secrets required: both endpoints are public and unauthenticated.
+# GitHub disables scheduled workflows after 60 days without repo activity.
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: keepalive
+  cancel-in-progress: false
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Wake and verify the Space app
+        run: |
+          set -uo pipefail
+          URL="https://aliyu0659-tinyproxy-space.hf.space/gradio_api/info"
+          for i in 1 2 3; do
+            code=$(curl -sS -o /tmp/info.json -w '%{http_code}' -m 60 \
+              -H 'User-Agent: keepalive-gha/1.0' "$URL" || echo 000)
+            echo "attempt $i -> HTTP $code"
+            alive=$(python3 -c 'import json,sys; d=json.load(open("/tmp/info.json")); print("yes" if isinstance(d.get("named_endpoints"), dict) else "no")' 2>/dev/null || echo no)
+            if [ "$code" = "200" ] && [ "$alive" = "yes" ]; then
+              python3 -c 'import json; print("endpoints:", len(json.load(open("/tmp/info.json"))["named_endpoints"]))'
+              exit 0
+            fi
+            sleep 20
+          done
+          echo "::error::Space is not serving a live app (asleep, paused, or crashed)"
+          exit 1
+
+      - name: Verify the edge keepalive probe
+        if: always()
+        run: |
+          set -uo pipefail
+          code=$(curl -sS -o /tmp/health.json -w '%{http_code}' -m 90 \
+            -H 'User-Agent: keepalive-gha/1.0' \
+            https://tinyproxy-keepalive.second-brain-minop1098.workers.dev/health || echo 000)
+          echo "edge http $code"
+          cat /tmp/health.json 2>/dev/null || true
+          echo
+          python3 -c 'import json,sys; d=json.load(open("/tmp/health.json")); print("ready:", d.get("ready")); sys.exit(0 if d.get("ready") else 1)' \
+            || { echo "::error::edge probe reports not ready"; exit 1; }
